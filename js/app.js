@@ -4,7 +4,7 @@ import { readTags, guessFromFilename, audioDuration, compressArt, hashFile } fro
 import { Player } from './player.js';
 import { providers, Downloads } from './sources.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -546,7 +546,7 @@ function vSpotify() {
       ${S.embeds.length ? S.embeds.map((e, i) => `<div style="margin-bottom:14px"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px"><span class="badge warn">Online only · Spotify</span><button class="link" data-act="sp-remove" data-i="${i}">Remove</button></div>${online ? embedFrame(e) : `<div class="glass small muted" style="padding:16px;border-radius:14px">Spotify ${esc(e.type)} · available when online</div>`}</div>`).join('') : '<p class="muted small" style="text-align:center;margin:20px 0">Saved Spotify players will appear here.</p>'}
       </div></div>`;
 }
-function pickTextFile(accept) { return new Promise(res => { const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.onchange = () => res(i.files[0] || null); i.click(); }); }
+function pickTextFile(accept) { return new Promise(res => { const i = document.createElement('input'); i.type = 'file'; if (accept) i.accept = accept; i.onchange = () => res(i.files[0] || null); i.click(); }); }
 
 // ---- Settings ----
 const ACCENTS = { aurora: ['#9d8cff', '#4fe0ff'], ember: ['#ffb36b', '#ff4f8b'], lagoon: ['#5effc4', '#2fb4ff'], rose: ['#ffc2e6', '#c46bff'], mono: ['#ffffff', '#9aa3b5'] };
@@ -845,7 +845,8 @@ document.addEventListener('click', async e => {
       for (const t of dl) { player.forget(t.id); await db.deleteTrack(t.id); } await loadLibrary(); render(); toast('Downloads deleted'); break;
     }
     case 'sp-csv': {
-      const f = await pickTextFile('.csv,text/csv,text/plain'); if (!f) return;
+      const f = await pickTextFile(''); if (!f) return;
+      if (f.size > 20 * 1024 * 1024 || /^(audio|video|image)\//.test(f.type)) { toast('Pick the .csv file from Exportify', 3500); return; }
       try { const entries = entriesFromCSV(await f.text()); await createSpotifyPlaylist(f.name.replace(/\.(csv|txt)$/i, '').replace(/[_]+/g, ' ').trim(), entries); }
       catch (err) { toast(err.message, 4000); }
       break;
@@ -944,5 +945,5 @@ document.addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer?
     console.error(e);
     $('#view').innerHTML = `<div class="empty glass"><h3>EXOTIC couldn’t open its library</h3><p>${esc(e.message)}. If you're in private browsing mode, storage may be disabled.</p></div>`;
   }
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') { const had = !!navigator.serviceWorker.controller; navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !window.__reloaded) { window.__reloaded = true; location.reload(); } }); navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {}); }
 })();
