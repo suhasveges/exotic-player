@@ -4,7 +4,7 @@ import { readTags, guessFromFilename, audioDuration, compressArt, hashFile } fro
 import { Player } from './player.js';
 import { providers, Downloads } from './sources.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -48,7 +48,7 @@ const I = {
 const S = {
   tracks: [], byId: new Map(), playlists: [],
   settings: { accent: 'aurora', oled: false, quality: 'high', sort: 'added', libTab: 'songs' },
-  recentSearches: [], ctx: 'Your library', editPl: false, catalog: { q: '', results: null, loading: false, error: '' },
+  recentSearches: [], embeds: [], ctx: 'Your library', editPl: false, catalog: { q: '', results: null, loading: false, error: '' },
 };
 const artCache = new Map();
 
@@ -56,6 +56,77 @@ async function loadLibrary() {
   S.tracks = await db.all('tracks');
   S.byId = new Map(S.tracks.map(t => [t.id, t]));
   S.playlists = (await db.all('playlists')).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  for (const p of S.playlists) if (p.spotify && syncSpotify(p)) db.put('playlists', p);
+}
+
+// ---------------- Spotify: playlist import (CSV) + official embeds ----------------
+// EXOTIC never downloads Spotify audio. Imported playlists are matched against songs you own;
+// the rest are listed as "missing" with legal places to get them. Embeds use Spotify's own player (online only).
+const norm = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/\((?:feat|ft|with)[^)]*\)|\[(?:feat|ft|with)[^\]]*\]/g, ' ')
+  .replace(/\s-\s.*\b(remaster(ed)?|version|edit|live|mix|mono|stereo|from)\b.*$/, '')
+  .replace(/\s(feat|ft)\.?\s.*$/, '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
+function findMatch(e) {
+  const t = norm(e.title), a = norm((e.artist || '').split(/,|;| & /)[0]);
+  if (!t) return null;
+  const hits = S.tracks.filter(x => norm(x.title) === t);
+  const good = hits.find(x => { const xa = norm(x.artist); return !a || !xa || xa.includes(a) || a.includes(xa); });
+  return good ? good.id : null;
+}
+function syncSpotify(p) {
+  const matched = p.spotify.entries.filter(e => !e.skip).map(e => { if (!(e.trackId && S.byId.has(e.trackId))) e.trackId = findMatch(e); return e.trackId; }).filter(Boolean);
+  const keep = p.trackIds.filter(id => S.byId.has(id));
+  const next = [...keep, ...matched.filter(id => !keep.includes(id))];
+  const changed = next.join() !== p.trackIds.join();
+  p.trackIds = next; return changed;
+}
+function removeFromPlaylist(p, id) {
+  p.trackIds = p.trackIds.filter(x => x !== id);
+  if (p.spotify) p.spotify.entries.forEach(e => { if (e.trackId === id) e.skip = true; });
+}
+function parseCSV(text) {
+  const rows = []; let row = [], f = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"') q = true;
+    else if (c === ',') { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); f = ''; if (row.some(x => x.trim())) rows.push(row); row = []; }
+    else f += c;
+  }
+  row.push(f); if (row.some(x => x.trim())) rows.push(row);
+  return rows;
+}
+function entriesFromCSV(text) {
+  const rows = parseCSV(text.replace(/^\uFEFF/, ''));
+  if (rows.length < 2) throw new Error('That file has no songs in it.');
+  const h = rows[0].map(x => x.trim().toLowerCase());
+  const col = (...names) => { for (const n of names) { const i = h.findIndex(x => x === n); if (i >= 0) return i; } for (const n of names) { const i = h.findIndex(x => x.includes(n)); if (i >= 0) return i; } return -1; };
+  const ti = col('track name', 'name', 'title', 'song'), ai = col('artist name(s)', 'artist name', 'artists', 'artist'), al = col('album name', 'album'), ui = col('track uri', 'spotify uri', 'uri');
+  if (ti < 0) throw new Error('Could not find a song-name column. Export the playlist with Exportify and try again.');
+  return rows.slice(1).map(r => ({ title: (r[ti] || '').trim(), artist: ai >= 0 ? (r[ai] || '').trim() : '', album: al >= 0 ? (r[al] || '').trim() : '', uri: ui >= 0 ? (r[ui] || '').trim() : '' })).filter(e => e.title);
+}
+function entriesFromText(text) { // one song per line: "Artist - Title"
+  return text.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => { const m = l.match(/^(.+?)\s[-–—]\s(.+)$/); return m ? { artist: m[1].trim(), title: m[2].trim(), album: '', uri: '' } : { artist: '', title: l, album: '', uri: '' }; });
+}
+async function createSpotifyPlaylist(name, entries) {
+  const p = { id: uid(), name: name || 'Spotify playlist', description: 'Imported from Spotify', trackIds: [], createdAt: Date.now(), artId: null, spotify: { entries, importedAt: Date.now() } };
+  syncSpotify(p); await savePlaylist(p);
+  const owned = p.trackIds.length;
+  toast(`Imported ${entries.length} songs · ${owned} already in your library`, 4000);
+  location.hash = '#/playlist/' + p.id;
+}
+function parseSpotifyUrl(u) {
+  u = String(u || '').trim();
+  let m = u.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:embed\/)?(track|album|playlist|artist|episode|show)\/([A-Za-z0-9]{10,})/);
+  if (!m) m = u.match(/^spotify:(track|album|playlist|artist|episode|show):([A-Za-z0-9]{10,})$/);
+  return m ? { type: m[1], id: m[2] } : null;
+}
+const embedSrc = e => `https://open.spotify.com/embed/${e.type}/${encodeURIComponent(e.id)}?utm_source=exotic&theme=0`;
+const embedFrame = (e, h) => `<iframe title="Spotify ${esc(e.type)}" src="${embedSrc(e)}" width="100%" height="${h || (e.type === 'track' || e.type === 'episode' ? 152 : 352)}" frameborder="0" loading="lazy" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" style="border-radius:14px;display:block"></iframe>`;
+function buyLinks(e) {
+  const q = encodeURIComponent(`${e.artist ? e.artist.split(',')[0] + ' ' : ''}${e.title}`);
+  return [['Freegal (free with library card)', 'https://www.freegalmusic.com/'], ['Apple / iTunes', `https://music.apple.com/us/search?term=${q}`], ['Amazon MP3', `https://www.amazon.com/s?k=${q}&i=digital-music`], ['Bandcamp', `https://bandcamp.com/search?q=${q}`]];
 }
 
 const albumKey = t => (t.album || 'Unknown Album').trim().toLowerCase();
@@ -188,9 +259,9 @@ function setTop(title, actions = '', isTop = true) {
 
 function render(nav = false) {
   const r = route(), v = $('#view');
-  const tab = TOP.includes(r.name) ? r.name : ({ album: 'library', artist: 'library', playlist: 'library', collection: 'home', catalog: 'discover' }[r.name] || 'home');
+  const tab = TOP.includes(r.name) ? r.name : ({ album: 'library', artist: 'library', playlist: 'library', collection: 'home', catalog: 'discover', spotify: 'library' }[r.name] || 'home');
   $$('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
-  const views = { home: vHome, search: vSearch, library: vLibrary, discover: vDiscover, settings: vSettings, album: vAlbum, artist: vArtist, playlist: vPlaylist, collection: vCollection, catalog: vCatalog };
+  const views = { home: vHome, search: vSearch, library: vLibrary, discover: vDiscover, settings: vSettings, album: vAlbum, artist: vArtist, playlist: vPlaylist, collection: vCollection, catalog: vCatalog, spotify: vSpotify };
   const y = v.scrollTop;
   v.innerHTML = (views[r.name] || vHome)(r);
   if (nav) { v.scrollTop = 0; v.classList.remove('enter'); void v.offsetWidth; v.classList.add('enter'); } else v.scrollTop = y;
@@ -263,7 +334,7 @@ function sortTracks(list) {
 function vLibrary(r) {
   const tab = r.a || S.settings.libTab || 'songs';
   setTop('Library', `<button class="icon-btn" data-act="new-playlist" aria-label="New playlist">${I.addlist}</button><button class="icon-btn" data-act="import" aria-label="Import music">${I.plus}</button>`);
-  const chips = ['songs', 'albums', 'artists', 'playlists', 'downloaded'].map(k => `<button class="chip ${k === tab ? 'on' : ''}" data-href="#/library/${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('');
+  const chips = ['songs', 'albums', 'artists', 'playlists', 'downloaded'].map(k => `<button class="chip ${k === tab ? 'on' : ''}" data-href="#/library/${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('') + `<button class="chip" data-href="#/spotify" style="color:#1ed760">Spotify</button>`;
   let body = '';
   if (!S.tracks.length && tab !== 'playlists') body = empty(I.music, 'No music yet', 'Import audio files you own (MP3, FLAC, M4A, AAC, WAV) or grab free music.', importBtn + freeBtn);
   else if (tab === 'songs' || tab === 'downloaded') {
@@ -282,6 +353,7 @@ function vLibrary(r) {
   } else if (tab === 'playlists') {
     body = `<div class="toolbar"><span>${S.playlists.length} playlists</span></div><div class="rows">
       <div class="row" role="button" tabindex="0" data-act="new-playlist"><div class="art gen" data-l="+" style="--gen:linear-gradient(135deg,var(--a1),var(--a2));font-size:48px"></div><div class="meta"><div class="t">New playlist</div><div class="s">Build your own mix</div></div></div>
+      <div class="row" role="button" tabindex="0" data-href="#/spotify"><div class="art gen" data-l="S" style="--gen:linear-gradient(135deg,#1ed760,#0b3d22);font-size:48px"></div><div class="meta"><div class="t">Import Spotify playlist</div><div class="s">Match it to songs you own</div></div></div>
       <div class="row" role="button" tabindex="0" data-href="#/collection/favorites">${art(null, 'Favorites ♥', '', '♥')}<div class="meta"><div class="t">Favorites</div><div class="s">${S.tracks.filter(t => t.favorite).length} songs</div></div></div>
       ${S.playlists.map(p => `<div class="row" role="button" tabindex="0" data-href="#/playlist/${esc(p.id)}">${plArt(p)}<div class="meta"><div class="t">${esc(p.name)}</div><div class="s">${p.trackIds.length} songs</div></div></div>`).join('')}</div>`;
   }
@@ -328,8 +400,14 @@ function vPlaylist(r) {
       <div class="rows">${list.map((t, i) => `<div class="row qrow">${art(t.artId, t.album || t.title)}<div class="meta"><div class="t">${esc(t.title)}</div><div class="s">${esc(t.artist)}</div></div>
       <div class="qbtns"><button class="icon-btn" data-act="pl-move" data-i="${i}" data-d="-1" aria-label="Move up">${I.up}</button><button class="icon-btn" data-act="pl-move" data-i="${i}" data-d="1" aria-label="Move down">${I.down}</button><button class="icon-btn" data-act="pl-remove" data-i="${i}" aria-label="Remove">${I.x}</button></div></div>`).join('')}</div>`;
   }
-  return detail({ title: p.name, sub: `${p.description ? esc(p.description) + ' · ' : ''}${list.length} songs · ${fmt(dur)}`, artHtml: plArt(p), list, ctxName: p.name, pl: p.id,
-    actions: `<button class="icon-btn" data-act="pl-add-songs" data-id="${esc(p.id)}" aria-label="Add songs">${I.plus}</button><button class="icon-btn" data-act="pl-edit" data-id="${esc(p.id)}" aria-label="Edit order">${I.queue}</button>` });
+  const missing = p.spotify ? p.spotify.entries.filter(e => !e.skip && !e.trackId) : [];
+  const missingHTML = missing.length ? `<div class="section"><div class="section-head"><h3>Missing · ${missing.length}</h3></div>
+    <p class="muted small pad" style="margin:-6px 0 10px">Get these legally and import them — they’ll slot into this playlist automatically.</p>
+    <div class="rows">${missing.map(e => { const k = p.spotify.entries.indexOf(e); return `<div class="row"><div class="art gen" data-l="${esc((e.title[0] || '?').toUpperCase())}" style="--gen:${gradient(e.album || e.title)};opacity:.45"></div>
+      <div class="meta"><div class="t" style="color:var(--muted)">${esc(e.title)}</div><div class="s"><span class="badge">Not owned</span><span>${esc(e.artist)}</span></div></div>
+      <button class="icon-btn" data-act="missing-menu" data-pl="${esc(p.id)}" data-k="${k}" aria-label="Options">${I.more}</button></div>`; }).join('')}</div></div>` : '';
+  return detail({ title: p.name, sub: `${p.description ? esc(p.description) + ' · ' : ''}${p.spotify ? `${list.length} of ${list.length + missing.length} owned` : list.length + ' songs'} · ${fmt(dur)}`, artHtml: plArt(p), list, ctxName: p.name, pl: p.id,
+    actions: `<button class="icon-btn" data-act="pl-add-songs" data-id="${esc(p.id)}" aria-label="Add songs">${I.plus}</button><button class="icon-btn" data-act="pl-edit" data-id="${esc(p.id)}" aria-label="Edit order">${I.queue}</button>` }) + missingHTML;
 }
 
 function vSearch(r) {
@@ -374,6 +452,7 @@ function vDiscover(r) {
     ${!c.results && !c.loading ? `<div class="chips" style="margin-bottom:18px">${SUGGEST.map(s => `<button class="chip" data-act="catalog-q" data-q="${s}">${s}</button>`).join('')}</div>
     <div class="notice glass">${I.shield.replace('<svg', '<svg style="width:18px;height:18px;vertical-align:-4px;margin-right:6px;color:var(--a-solid)"')}<b>Only legal downloads.</b> EXOTIC searches the Internet Archive for <b>public-domain</b> and <b>Creative Commons</b> recordings — every result is licensed for free download. Songs you own can be imported from your device. EXOTIC never rips or bypasses DRM from streaming services.</div>` : ''}
     <div id="catalog-results">${results}</div>
+    <div class="pad" style="margin-bottom:8px"><a class="btn ghost" style="width:100%" href="#/spotify"><span style="color:#1ed760;font-weight:900">●</span>Spotify: import playlists & listen online</a></div>
     <div class="section"><div class="section-head"><h3>Downloads</h3><button class="link" data-act="dl-clear">Clear finished</button></div><div id="dl-list"></div></div>
     <div class="section"><div class="section-head"><h3>Storage</h3></div><div id="storage" class="pad"></div></div>`;
 }
@@ -446,6 +525,28 @@ async function refreshCatalogButtons() {
     else if (j?.status === 'failed') { btn.innerHTML = I.retry; badge.className = 'badge warn'; badge.textContent = 'Failed — tap retry'; }
   }
 }
+
+// ---- Spotify page ----
+function vSpotify() {
+  setTop('Spotify', '', false);
+  const online = navigator.onLine;
+  return `<div class="notice glass"><b>How this works.</b> Spotify’s songs are copy-protected, so they can’t be downloaded into EXOTIC. What you <i>can</i> do: bring your playlists over (EXOTIC plays every song you own and lists the rest), and play anything through Spotify’s official player below while online.</div>
+    <div class="section"><div class="section-head"><h3>1 · Import a playlist</h3></div>
+      <div class="pad"><div class="glass" style="border-radius:var(--r-lg);padding:16px">
+        <ol class="small" style="margin:0 0 14px;padding-left:18px;line-height:1.7;color:var(--muted)">
+          <li>Open <a class="link" style="color:var(--a-solid)" href="https://exportify.net" target="_blank" rel="noopener">exportify.net ↗</a> and log in with Spotify.</li>
+          <li>Tap <b style="color:var(--text)">Export</b> next to a playlist — a .csv file downloads.</li>
+          <li>Come back and tap the button below to pick that file.</li></ol>
+        <div class="btn-row"><button class="btn primary sm" data-act="sp-csv">${I.import}Import CSV file</button><button class="btn ghost sm" data-act="sp-paste">Paste a list instead</button></div>
+      </div></div></div>
+    <div class="section"><div class="section-head"><h3>2 · Listen online</h3></div>
+      <div class="pad"><form class="field glass" data-act="sp-embed-form"><svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><input id="sp-url" placeholder="Paste a Spotify album, playlist or song link" autocomplete="off" enterkeyhint="go"></form>
+      <p class="muted small" style="margin:8px 2px 14px">In Spotify: ⋯ → Share → Copy link. Plays full songs if you’re logged into Spotify in this browser, otherwise 30-second previews. Needs internet.</p>
+      ${!online ? '<p class="small" style="color:#ffb86b">You’re offline — Spotify players appear when you reconnect. Your own music still plays.</p>' : ''}
+      ${S.embeds.length ? S.embeds.map((e, i) => `<div style="margin-bottom:14px"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px"><span class="badge warn">Online only · Spotify</span><button class="link" data-act="sp-remove" data-i="${i}">Remove</button></div>${online ? embedFrame(e) : `<div class="glass small muted" style="padding:16px;border-radius:14px">Spotify ${esc(e.type)} · available when online</div>`}</div>`).join('') : '<p class="muted small" style="text-align:center;margin:20px 0">Saved Spotify players will appear here.</p>'}
+      </div></div>`;
+}
+function pickTextFile(accept) { return new Promise(res => { const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.onchange = () => res(i.files[0] || null); i.click(); }); }
 
 // ---- Settings ----
 const ACCENTS = { aurora: ['#9d8cff', '#4fe0ff'], ember: ['#ffb36b', '#ff4f8b'], lagoon: ['#5effc4', '#2fb4ff'], rose: ['#ffc2e6', '#c46bff'], mono: ['#ffffff', '#9aa3b5'] };
@@ -702,7 +803,7 @@ document.addEventListener('click', async e => {
       const t = S.byId.get(id); if (!confirm(`Delete “${t.title}” from EXOTIC? The file will be removed from this app.`)) return;
       player.forget(id); await db.deleteTrack(id); await loadLibrary(); closeSheet(); render(); toast('Deleted'); break;
     }
-    case 'rm-from-pl': { const p = S.playlists.find(x => x.id === el.dataset.pl); p.trackIds = p.trackIds.filter(x => x !== id); await savePlaylist(p); closeSheet(); render(); toast('Removed from playlist'); break; }
+    case 'rm-from-pl': { const p = S.playlists.find(x => x.id === el.dataset.pl); removeFromPlaylist(p, id); await savePlaylist(p); closeSheet(); render(); toast('Removed from playlist'); break; }
     case 'new-playlist': playlistForm(null, el.dataset.add || ''); break;
     case 'add-to-this-pl': {
       const p = S.playlists.find(x => x.id === el.dataset.pl); const add = el.dataset.add.split(',').filter(x => !p.trackIds.includes(x));
@@ -720,7 +821,7 @@ document.addEventListener('click', async e => {
     case 'pl-edit': closeSheet(true); S.editPl = id; render(); break;
     case 'pl-done': S.editPl = false; render(); break;
     case 'pl-move': { const p = S.playlists.find(x => x.id === route().a); const i = +el.dataset.i, j = i + +el.dataset.d; if (j < 0 || j >= p.trackIds.length) return; [p.trackIds[i], p.trackIds[j]] = [p.trackIds[j], p.trackIds[i]]; await savePlaylist(p); render(); break; }
-    case 'pl-remove': { const p = S.playlists.find(x => x.id === route().a); p.trackIds.splice(+el.dataset.i, 1); await savePlaylist(p); render(); break; }
+    case 'pl-remove': { const p = S.playlists.find(x => x.id === route().a); removeFromPlaylist(p, p.trackIds[+el.dataset.i]); await savePlaylist(p); render(); break; }
     case 'pl-add-songs': addSongsSheet(id); break;
     case 'pl-add-one': { const p = S.playlists.find(x => x.id === el.dataset.pl); if (p.trackIds.includes(id)) { p.trackIds = p.trackIds.filter(x => x !== id); el.innerHTML = I.plus; } else { p.trackIds.push(id); el.innerHTML = I.check; } await savePlaylist(p); render(); break; }
     case 'q-jump': closeSheet(); player.jumpUpcoming(+el.dataset.k); break;
@@ -743,6 +844,27 @@ document.addEventListener('click', async e => {
       if (!confirm(`Delete all ${dl.length} downloaded songs?`)) return;
       for (const t of dl) { player.forget(t.id); await db.deleteTrack(t.id); } await loadLibrary(); render(); toast('Downloads deleted'); break;
     }
+    case 'sp-csv': {
+      const f = await pickTextFile('.csv,text/csv,text/plain'); if (!f) return;
+      try { const entries = entriesFromCSV(await f.text()); await createSpotifyPlaylist(f.name.replace(/\.(csv|txt)$/i, '').replace(/[_]+/g, ' ').trim(), entries); }
+      catch (err) { toast(err.message, 4000); }
+      break;
+    }
+    case 'sp-paste': openSheet(`<h3>Paste a song list</h3><form class="form" data-act="sp-paste-form">
+      <label class="lbl" for="sp-name">Playlist name</label><div class="field"><input id="sp-name" name="name" placeholder="My Spotify mix" maxlength="80"></div>
+      <label class="lbl" for="sp-list">One song per line: Artist - Title</label><textarea id="sp-list" name="list" rows="8" style="width:100%;border-radius:14px;padding:12px;background:var(--glass-2);border:1px solid var(--glass-line);font-size:15px;resize:vertical" placeholder="Daft Punk - One More Time&#10;Frank Ocean - Pink + White"></textarea>
+      <div class="btn-row"><button type="button" class="btn ghost" data-act="close-sheet">Cancel</button><button class="btn primary">Import</button></div></form>`); break;
+    case 'sp-remove': S.embeds.splice(+el.dataset.i, 1); await db.put('kv', S.embeds, 'embeds'); render(); break;
+    case 'missing-menu': {
+      const p = S.playlists.find(x => x.id === el.dataset.pl), e = p.spotify.entries[+el.dataset.k];
+      const sp = e.uri && parseSpotifyUrl(e.uri);
+      openSheet(`<div class="sheet-head"><div style="min-width:0"><div class="t">${esc(e.title)}</div><div class="s">${esc(e.artist)}</div></div></div>
+        ${sp && navigator.onLine ? `<div style="padding:4px 4px 10px">${embedFrame(sp, 152)}</div>` : ''}
+        <p class="muted small" style="margin:6px 10px">Get it legally, then Import it — it joins this playlist automatically:</p>
+        ${buyLinks(e).map(([l, u]) => `<a class="act" href="${esc(u)}" target="_blank" rel="noopener">${I.globe}<span>${esc(l)}</span></a>`).join('')}
+        ${act('missing-hide', I.x, 'Hide from this playlist', `data-pl="${esc(p.id)}" data-k="${el.dataset.k}"`, 'danger')}`); break;
+    }
+    case 'missing-hide': { const p = S.playlists.find(x => x.id === el.dataset.pl); p.spotify.entries[+el.dataset.k].skip = true; await savePlaylist(p); closeSheet(); render(); break; }
     case 'reset': if (!confirm('Erase your entire EXOTIC library, playlists and settings from this device? This cannot be undone.')) return; player.pause(); await db.clearAll(); location.hash = '#/home'; location.reload(); break;
   }
 });
@@ -774,6 +896,16 @@ document.addEventListener('submit', async e => {
     await db.put('tracks', t); await loadLibrary(); closeSheet(); render(); toast('Saved');
     if (player.current?.id === t.id) { player.current = t; updatePlayerTrack(); player._mediaMeta(t); }
   }
+  if (a === 'sp-embed-form') {
+    const e = parseSpotifyUrl($('#sp-url').value);
+    if (!e) { toast('That doesn’t look like a Spotify link'); return; }
+    if (!S.embeds.some(x => x.id === e.id)) { S.embeds.unshift({ ...e, addedAt: Date.now() }); await db.put('kv', S.embeds, 'embeds'); }
+    render(); toast('Added Spotify player');
+  }
+  if (a === 'sp-paste-form') {
+    const entries = entriesFromText(data.list || ''); if (!entries.length) { toast('Paste at least one song'); return; }
+    closeSheet(true); await createSpotifyPlaylist(data.name.trim() || 'Pasted playlist', entries);
+  }
   if (a === 'save-pl') {
     const name = data.name.trim(); if (!name) return;
     let p = f.dataset.id ? S.playlists.find(x => x.id === f.dataset.id) : null;
@@ -785,6 +917,9 @@ document.addEventListener('submit', async e => {
   }
 });
 
+window.addEventListener('blur', () => setTimeout(() => { if (document.activeElement?.tagName === 'IFRAME' && player.playing) { player.pause(); toast('Paused EXOTIC for Spotify', 1500); } }, 0));
+window.addEventListener('online', () => { if (route().name === 'spotify') render(); });
+window.addEventListener('offline', () => { if (route().name === 'spotify') render(); });
 $('#back').onclick = () => history.length > 1 ? history.back() : (location.hash = '#/home');
 $('#view').addEventListener('scroll', () => $('#topbar').classList.toggle('scrolled', $('#view').scrollTop > 4), { passive: true });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('.row[role=button]')) e.target.click(); });
@@ -795,7 +930,8 @@ document.addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer?
 // ---------------- Boot ----------------
 (async function boot() {
   try {
-    const [settings, recent, ctx] = await Promise.all([db.get('kv', 'settings'), db.get('kv', 'recent'), db.get('kv', 'ctx')]);
+    const [settings, recent, ctx, embeds] = await Promise.all([db.get('kv', 'settings'), db.get('kv', 'recent'), db.get('kv', 'ctx'), db.get('kv', 'embeds')]);
+    S.embeds = embeds || [];
     if (settings) Object.assign(S.settings, settings);
     S.recentSearches = recent || []; S.ctx = ctx || S.ctx;
     applySettings();
